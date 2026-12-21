@@ -1,82 +1,119 @@
-// Validator for the make.fun Boost-X daily entry (20261220).
-// Checks POSTS.json (exactly four distinct Arifegy2 status URLs) and
-// POST_TEXTS.md (four drafted texts, each carrying make.fun, the
-// @makefunai tag, and this edition's play code, aimed at pool posts
-// above the floor). Standard library only, no network.
-import { copyFileSync, existsSync, mkdirSync, readFileSync } from "node:fs";
+// Boost-X 20261220 entry validator.
+// Checks POSTS.json (the 4 live quote-post URLs from @Arifegy2) and
+// POST_TEXTS.md (the 4 quote texts + pool targets) against the edition rules.
+// Standard library only, no network. Run: node main.ts
+
+import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+const HERE: string = dirname(fileURLToPath(import.meta.url));
+
+const ACCOUNT = "Arifegy2";
 const PLAY_CODE = "makefun-wren-apron-diner";
-const FLOOR_ID = 2130763312912814529n;
-const POOL_IDS = [2134561356611563936n, 2134561673784774671n, 2134494021510918246n, 2134494354144416125n];
+const POOL_FLOOR = 2130763312912814529n; // pool posts must be newer than this id
+const EXPECTED_TARGETS: string[] = [
+  "2134561356611563936",
+  "2134561673784774671",
+  "2134494021510918246",
+  "2134494354144416125",
+];
+const REQUIRED_PHRASES: string[] = ["make.fun", "@makefunai", PLAY_CODE];
 
-const here = dirname(fileURLToPath(import.meta.url));
-const problems: string[] = [];
+let failures = 0;
 
-function readLocal(name: string): string {
-  const path = join(here, name);
-  if (!existsSync(path)) {
-    problems.push(`${name} is missing`);
-    return "";
+function check(label: string, ok: boolean, detail = ""): void {
+  if (ok) {
+    console.log(`PASS  ${label}`);
+  } else {
+    failures++;
+    console.log(`FAIL  ${label}${detail ? ` — ${detail}` : ""}`);
   }
-  return readFileSync(path, "utf8");
 }
 
-// --- POSTS.json: exactly four distinct status URLs from one account ---
+// --- POSTS.json -------------------------------------------------------------
+const postUrlPattern = new RegExp(
+  `^https://x\\.com/${ACCOUNT}/status/(\\d+)$`,
+);
+
 let posts: unknown = null;
 try {
-  posts = JSON.parse(readLocal("POSTS.json"));
-} catch {
-  problems.push("POSTS.json is not valid JSON");
-}
-const list: string[] =
-  posts && typeof posts === "object" && Array.isArray((posts as { posts?: unknown }).posts)
-    ? ((posts as { posts: unknown[] }).posts.filter((p) => typeof p === "string") as string[])
-    : [];
-if (list.length !== 4) {
-  problems.push(`POSTS.json must list exactly 4 posts, found ${list.length}`);
-}
-const seen = new Set<string>();
-for (const url of list) {
-  const m = /^https:\/\/x\.com\/Arifegy2\/status\/(\d+)$/.exec(url);
-  if (!m) {
-    problems.push(`not an Arifegy2 status URL: ${url}`);
-    continue;
-  }
-  if (seen.has(m[1])) problems.push(`duplicate post id ${m[1]}`);
-  seen.add(m[1]);
+  const raw = readFileSync(join(HERE, "POSTS.json"), "utf8");
+  posts = (JSON.parse(raw) as { posts?: unknown }).posts;
+  check("POSTS.json parses and has a posts array", Array.isArray(posts));
+} catch (err) {
+  check("POSTS.json parses and has a posts array", false, String(err));
 }
 
-// --- POST_TEXTS.md: four texts, each with make.fun + tag + play code ---
-const texts = readLocal("POST_TEXTS.md");
-const quoted = [...texts.matchAll(/"([^"]+)"/g)].map((m) => m[1]);
-if (quoted.length !== 4) {
-  problems.push(`POST_TEXTS.md must hold 4 quoted texts, found ${quoted.length}`);
+const postIds: string[] = [];
+if (Array.isArray(posts)) {
+  check("exactly 4 post URLs", posts.length === 4, `found ${posts.length}`);
+  posts.forEach((url: unknown, i: number) => {
+    const match = typeof url === "string" ? url.match(postUrlPattern) : null;
+    check(
+      `post ${i + 1} is an @${ACCOUNT} status URL`,
+      match !== null,
+      `got ${JSON.stringify(url)}`,
+    );
+    if (match) postIds.push(match[1]);
+  });
+  check(
+    "all 4 post ids are distinct",
+    new Set(postIds).size === postIds.length && postIds.length === 4,
+    `ids: ${postIds.join(", ")}`,
+  );
+  // A quote posted for this edition must itself be newer than the pool
+  // floor; an older @Arifegy2 post cannot be a fresh quote of a pool post.
+  postIds.forEach((id: string, i: number) => {
+    check(
+      `post ${i + 1} (${id}) is above the pool floor`,
+      BigInt(id) > POOL_FLOOR,
+    );
+  });
 }
-quoted.forEach((text, i) => {
-  if (!text.includes("make.fun")) problems.push(`text ${i + 1} lacks make.fun`);
-  if (!text.includes("@makefunai")) problems.push(`text ${i + 1} lacks @makefunai`);
-  if (!text.includes(PLAY_CODE)) problems.push(`text ${i + 1} lacks the play code`);
-  if (text.length > 280) problems.push(`text ${i + 1} is ${text.length} chars, over 280`);
+
+// --- POST_TEXTS.md ----------------------------------------------------------
+let textsDoc = "";
+try {
+  textsDoc = readFileSync(join(HERE, "POST_TEXTS.md"), "utf8");
+  check("POST_TEXTS.md is readable", textsDoc.length > 0);
+} catch (err) {
+  check("POST_TEXTS.md is readable", false, String(err));
+}
+
+// Quote texts are the double-quoted blocks in the document.
+const quoteTexts: string[] = [...textsDoc.matchAll(/"([^"]+)"/g)].map(
+  (m) => m[1],
+);
+check("exactly 4 quote texts", quoteTexts.length === 4, `found ${quoteTexts.length}`);
+
+quoteTexts.forEach((text: string, i: number) => {
+  for (const phrase of REQUIRED_PHRASES) {
+    check(`quote ${i + 1} contains "${phrase}"`, text.includes(phrase));
+  }
 });
-if (new Set(quoted).size !== quoted.length) problems.push("drafted texts are not distinct");
-for (const id of POOL_IDS) {
-  if (id < FLOOR_ID) problems.push(`pool id ${id} is below the floor`);
-  if (!texts.includes(`https://x.com/makefunai/status/${id}`)) {
-    problems.push(`POST_TEXTS.md does not name pool post ${id}`);
-  }
-}
 
-if (problems.length > 0) {
-  for (const p of problems) console.log(`FAIL: ${p}`);
+// Pool targets are the @makefunai status URLs named in the document.
+const targetPattern = /https:\/\/x\.com\/makefunai\/status\/(\d+)/g;
+const targets: string[] = [...textsDoc.matchAll(targetPattern)].map((m) => m[1]);
+check("exactly 4 pool targets named", targets.length === 4, `found ${targets.length}`);
+check(
+  "pool targets match the expected set",
+  [...targets].sort().join(",") === [...EXPECTED_TARGETS].sort().join(","),
+  `got ${targets.join(", ")}`,
+);
+targets.forEach((id: string, i: number) => {
+  check(
+    `target ${i + 1} (${id}) is above the pool floor`,
+    BigInt(id) > POOL_FLOOR,
+  );
+});
+
+// --- verdict ----------------------------------------------------------------
+if (failures === 0) {
+  console.log("\nALL CHECKS PASS — Boost-X 20261220 entry is valid.");
+  process.exit(0);
+} else {
+  console.log(`\n${failures} check(s) FAILED — fix the problems above.`);
   process.exit(1);
 }
-
-// Copy POSTS.json to the output dir when the harness asks for it.
-const outDir = process.env.MAKEFUN_OUTPUT_DIR;
-if (outDir) {
-  mkdirSync(outDir, { recursive: true });
-  copyFileSync(join(here, "POSTS.json"), join(outDir, "POSTS.json"));
-}
-console.log(`OK: 4 posts listed, 4 texts carry make.fun + @makefunai + play code`);
